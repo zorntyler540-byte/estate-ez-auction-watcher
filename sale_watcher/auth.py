@@ -44,6 +44,22 @@ SELLER_LOGIN_URL = "https://seller.ctbids.com/services/api/v1/auth/token"
 BUYER_MFA_SEND_URL = "https://api.ctbids.com/services/api/v1/buyer/user/mfa/otp/send"
 BUYER_MFA_VERIFY_URL = "https://api.ctbids.com/services/api/v1/buyer/user/mfa/verify"
 BUYER_MFA_RESEND_URL = "https://api.ctbids.com/services/api/v1/buyer/user/mfa/otp/resend"
+# CT Seller added the same one-time code. Its site sends and checks the code on
+# sellerapi, then signs in again with the mfatoken. The buyer routes stay the
+# fallback for accounts that still answer there.
+SELLER_MFA_SEND_URL = "https://sellerapi.ctbids.com/services/api/v1/user/mfa/otp/send"
+SELLER_MFA_VERIFY_URL = "https://sellerapi.ctbids.com/services/api/v1/user/mfa/verify"
+SELLER_MFA_RESEND_URL = "https://sellerapi.ctbids.com/services/api/v1/user/mfa/otp/resend"
+_SELLER_SITE_HEADERS = {
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Origin": "https://seller.ctbids.com",
+    "Referer": "https://seller.ctbids.com/",
+}
 REFRESH_SKEW_SECONDS = 8 * 60  # refresh when fewer than 8 minutes remain
 
 _JS_READ_TOKENS = """() => ({
@@ -530,6 +546,142 @@ def verify_buyer_mfa(mfatoken: str, otp: str, *, trusted: bool = True) -> str:
     raise RuntimeError(last_err)
 
 
+def _post_seller(url: str, payload: dict) -> tuple[int, object, str]:
+    try:
+        resp = requests.post(
+            url,
+            data=json.dumps(payload),
+            headers=_SELLER_SITE_HEADERS,
+            timeout=30,
+        )
+    except requests.RequestException as exc:
+        log.warning("CT Seller code request could not connect: %s", type(exc).__name__)
+        raise RuntimeError(CTBIDS_UNREACHABLE_MESSAGE) from exc
+    text = resp.text or ""
+    try:
+        body: object = resp.json() if resp.content else {}
+    except Exception:
+        body = {}
+    return resp.status_code, body, text
+
+
+def _seller_device_details() -> dict:
+    return {
+        "browser": "Chrome",
+        "browserVersion": "131.0.0.0",
+        "userAgent": _SELLER_SITE_HEADERS["User-Agent"],
+        "os": "Windows",
+        "deviceType": "Desktop/Laptop",
+        "minScreenDim": 800,
+        "platform": "Win32",
+        "language": "en-US",
+        "languages": ["en-US", "en"],
+        "timezone": "America/Los_Angeles",
+        "cookieEnabled": True,
+    }
+
+
+def _seller_code_accepted(status: int, body: object) -> bool:
+    if status >= 400:
+        return False
+    if isinstance(body, dict) and str(body.get("status") or "").lower() == "failed":
+        return False
+    return True
+
+
+def send_seller_mfa_otp(mfatoken: str, channel: str, *, resend: bool = False) -> None:
+    """Email or text the one-time code for a CT Seller password sign-in."""
+    token = (mfatoken or "").strip()
+    if not token:
+        raise RuntimeError("Sign in again — the one-time-code session expired.")
+    url = SELLER_MFA_RESEND_URL if resend else SELLER_MFA_SEND_URL
+    otpvia = "email" if _mfa_channel(channel) == "email" else "sms"
+    status, body, _text = _post_seller(url, {"data": {"mfatoken": token, "otpvia": otpvia}})
+    if _seller_code_accepted(status, body):
+        return
+    legacy = BUYER_MFA_RESEND_URL if resend else BUYER_MFA_SEND_URL
+    legacy_status, legacy_body, _legacy_text = _post_ctbids(
+        legacy, {"data": {"mfatoken": token, "type": otpvia}}
+    )
+    if _seller_code_accepted(legacy_status, legacy_body):
+        return
+    failed = body if status >= 400 else legacy_body
+    failed_status = status if status >= 400 else legacy_status
+    raise RuntimeError(_login_error_message_from_body(failed, failed_status) or "Could not send the code.")
+
+
+def _seller_login_after_mfa(username: str, password: str, mfatoken: str, *, trusted: bool) -> str:
+    """CT Seller's second step: the password login again, plus the code token."""
+    username = (username or "").strip()
+    if not username or not password:
+        raise RuntimeError("Enter the CT Seller email and password, then the code.")
+    payload = {
+        "data": {
+            "username": username,
+            "password": _btoa(password),
+            "keep-user-logged-in": True,
+            "mfatoken": mfatoken,
+            "trustedbrowser": bool(trusted),
+            "devicedetails": _seller_device_details(),
+        }
+    }
+    urls = (
+        SELLER_LOGIN_URL,
+        "https://sellerapi.ctbids.com/services/api/v1/auth/token",
+    )
+    last_err = "CT Seller accepted the code but did not start a session."
+    for url in urls:
+        status, body, _text = _post_seller(url, payload)
+        if not _seller_code_accepted(status, body):
+            last_err = _login_error_message_from_body(body, status) or last_err
+            continue
+        access, refresh = _tokens_from_login_body(body)
+        if access:
+            _save_pair("seller", access, refresh)
+            _password_login_blocked_until.pop("seller", None)
+            return access
+        last_err = "CT Seller accepted the code but did not return a session token."
+    raise RuntimeError(last_err)
+
+
+def verify_seller_mfa(
+    mfatoken: str,
+    otp: str,
+    *,
+    username: str,
+    password: str,
+    trusted: bool = True,
+) -> str:
+    """Check a CT Seller one-time code and store the seller session."""
+    token = (mfatoken or "").strip()
+    code = "".join(ch for ch in (otp or "") if ch.isdigit())
+    if not token:
+        raise RuntimeError("Sign in again — the one-time-code session expired.")
+    if len(code) < 4:
+        raise RuntimeError("Enter the code CT Seller sent.")
+    status, body, _text = _post_seller(
+        SELLER_MFA_VERIFY_URL, {"data": {"mfatoken": token, "token": code}}
+    )
+    if _seller_code_accepted(status, body):
+        access, refresh = _tokens_from_login_body(body)
+        if access:
+            _save_pair("seller", access, refresh)
+            _password_login_blocked_until.pop("seller", None)
+            return access
+        return _seller_login_after_mfa(username, password, token, trusted=trusted)
+    legacy_status, legacy_body, _legacy_text = _post_ctbids(
+        BUYER_MFA_VERIFY_URL,
+        {"data": {"mfatoken": token, "otp": code, "isTrustedMode": bool(trusted)}},
+    )
+    if _seller_code_accepted(legacy_status, legacy_body):
+        access, refresh = _tokens_from_login_body(legacy_body)
+        if access:
+            _save_pair("seller", access, refresh)
+            _password_login_blocked_until.pop("seller", None)
+            return access
+    raise RuntimeError(_login_error_message_from_body(body, status) or "That code was not accepted.")
+
+
 def _login_error_message_from_body(body: object, status: int) -> str:
     msg = body.get("message") if isinstance(body, dict) else None
     if isinstance(msg, str) and msg.strip():
@@ -563,8 +715,8 @@ def _login_error_message(resp: requests.Response) -> str:
 def login_with_password(kind: str, username: str, password: str) -> str:
     """Sign in via CTBids API. Returns access token. Raises RuntimeError on failure.
 
-    Buyer logins on a new PC often raise ``BuyerMfaRequired`` instead of returning
-    a JWT — CTBids wants an email/SMS code first.
+    Buyer and seller logins on a new PC often raise ``BuyerMfaRequired`` instead of
+    returning a JWT — CTBids or CT Seller wants an email/SMS code first.
     """
     username = (username or "").strip()
     password = password or ""

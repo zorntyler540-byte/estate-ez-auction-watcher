@@ -51,8 +51,10 @@ from watcher import (
     save_login_credentials,
     save_watcher_config,
     send_buyer_mfa_otp,
+    send_seller_mfa_otp,
     sign_in_estate_ez,
     verify_buyer_mfa,
+    verify_seller_mfa,
     watcher_data_dir,
 )
 
@@ -4756,9 +4758,16 @@ class WatcherApp:
 
             def work() -> None:
                 try:
-                    send_buyer_mfa_otp(token, channel, resend=resend)
+                    if is_seller:
+                        send_seller_mfa_otp(token, channel, resend=resend)
+                    else:
+                        send_buyer_mfa_otp(token, channel, resend=resend)
                 except Exception as exc:
-                    msg = user_message(exc, "Send buyer sign-in code", service="CTBids")
+                    msg = user_message(
+                        exc,
+                        "Send seller sign-in code" if is_seller else "Send buyer sign-in code",
+                        service="CT Seller" if is_seller else "CTBids",
+                    )
                     self.root.after(0, lambda m=msg: _fail(m))
                     return
                 where = "email" if channel == "email" else "phone"
@@ -4785,10 +4794,23 @@ class WatcherApp:
 
             def work() -> None:
                 try:
-                    access = verify_buyer_mfa(token, code, trusted=trust_var.get())
+                    if is_seller:
+                        access = verify_seller_mfa(
+                            token,
+                            code,
+                            username=email_var.get().strip(),
+                            password=str(mfa_state.get("password") or ""),
+                            trusted=trust_var.get(),
+                        )
+                    else:
+                        access = verify_buyer_mfa(token, code, trusted=trust_var.get())
                     _save_creds()
                 except Exception as exc:
-                    msg = user_message(exc, "Verify buyer sign-in code", service="CTBids")
+                    msg = user_message(
+                        exc,
+                        "Verify seller sign-in code" if is_seller else "Verify buyer sign-in code",
+                        service="CT Seller" if is_seller else "CTBids",
+                    )
                     self.root.after(0, lambda m=msg: _fail(m))
                     return
                 self.root.after(0, lambda t=access: _ok(t))

@@ -39,7 +39,9 @@ try:
         save_login_credentials,
         save_seller_access_token,
         send_buyer_mfa_otp,
+        send_seller_mfa_otp,
         verify_buyer_mfa,
+        verify_seller_mfa,
         watcher_data_dir,
     )
     from estate_ez import (
@@ -69,7 +71,9 @@ except ImportError:  # noqa: BLE001 - package vs script import
         save_login_credentials,
         save_seller_access_token,
         send_buyer_mfa_otp,
+        send_seller_mfa_otp,
         verify_buyer_mfa,
+        verify_seller_mfa,
         watcher_data_dir,
     )
     from sale_watcher.estate_ez import (
